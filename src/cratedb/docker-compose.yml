@@ -1,0 +1,156 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # CrateDB 6.5.2 is the distributed SQL
+    # database for real-time analytics,
+    # packaged unmodified from the official
+    # Docker Hub image library/crate:6.5.2
+    # (version-pinned for amd64 and arm64,
+    # verified from the Docker Hub API),
+    # not latest. Licence: Apache-2.0
+    # (upstream LICENSE bundled verbatim as
+    # upstream-LICENSE.txt). The CrateDB
+    # and Crate.io names belong to their
+    # upstream authors and are not used to
+    # endorse this package; this app is not
+    # affiliated with or endorsed by
+    # Crate.io. Single-node mode only
+    # (-Cdiscovery.type=single-node): this
+    # package runs one node, not a cluster.
+    image: library/crate:6.5.2
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # All CrateDB state lives under /data:
+    # the cluster data (/data/data), logs
+    # (/data/log), blob store (/data/blobs,
+    # see the image's crate.yml) and the
+    # generated admin password file
+    # (/data/admin-password.txt, mode 600).
+    # Deleting the app data folder deletes
+    # the database and the password with it.
+    # The built-in crate superuser has no
+    # password and cannot log in from
+    # outside the container (see command).
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__:/data
+    # Single published port: host 19081 to
+    # container 4200, the Admin UI and HTTP
+    # SQL endpoint (http://<NAS>:19081/).
+    # The PostgreSQL wire port 5432 and the
+    # transport port 4300 are NOT published:
+    # the database is used through the Admin
+    # UI and the HTTP SQL endpoint only.
+    ports:
+      - "19081:4200"
+    # Only the timezone and a loopback proxy
+    # bypass are set. No credential is
+    # packaged: the admin password is
+    # generated on first start (see command).
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - no_proxy=127.0.0.1,localhost
+    # First-start init. No separate image is
+    # built; the script below reuses the
+    # image's own entrypoint, which creates
+    # /data/log and /data/data and drops to
+    # the crate user. On first start the node
+    # boots once without authentication so
+    # the admin user can be created, a random
+    # 32-character alphanumeric password is
+    # generated and saved as
+    # /data/admin-password.txt (mode 600),
+    # the user is granted all privileges,
+    # and the node restarts with host-based
+    # authentication enabled. On later starts
+    # the node boots directly with
+    # authentication. If the password file is
+    # deleted but the admin user still exists
+    # the password is reset to a new random
+    # value instead, so a lost file never
+    # locks the database. Sign in to the
+    # Admin UI as admin with the password from
+    # that file (open it in the NAS file
+    # manager). Keep the file private and back
+    # it up: without it there is no way to log
+    # in from outside the container.
+    # Host-based authentication: the crate
+    # superuser is trusted from the container
+    # loopback only (operator recovery through
+    # the container terminal; the NAS admin
+    # already owns the box), and every other
+    # connection must use password
+    # authentication. The usage data collector
+    # is disabled (-Cudc.enabled=false), so
+    # the server sends no telemetry.
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        PWFILE=/data/admin-password.txt
+        BASE="-Cdiscovery.type=single-node -Cudc.enabled=false"
+        HBA="-Cauth.host_based.enabled=true -Cauth.host_based.config.0.user=crate -Cauth.host_based.config.0.address=_local_ -Cauth.host_based.config.0.method=trust -Cauth.host_based.config.99.method=password"
+        if [ ! -f "$PWFILE" ]; then
+          /docker-entrypoint.sh crate $BASE &
+          CPID=$!
+          n=0
+          until curl -fs http://127.0.0.1:4200/ >/dev/null 2>&1; do
+            n=$((n+1))
+            [ "$n" -ge 90 ] && exit 1
+            sleep 2
+          done
+          PW=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 32)
+          if curl -fs -X POST http://127.0.0.1:4200/_sql -H 'Content-Type: application/json' -d '{"stmt":"select name from sys.users where name = '"'"'admin'"'"'"}' | grep -q '"admin"'; then
+            curl -fs -X POST http://127.0.0.1:4200/_sql -H 'Content-Type: application/json' -d "{\"stmt\":\"alter user admin set (password = '$PW')\"}"
+          else
+            curl -fs -X POST http://127.0.0.1:4200/_sql -H 'Content-Type: application/json' -d "{\"stmt\":\"create user admin with (password = '$PW')\"}"
+            curl -fs -X POST http://127.0.0.1:4200/_sql -H 'Content-Type: application/json' -d '{"stmt":"grant all privileges to admin"}'
+          fi
+          printf '%s' "$PW" > "$PWFILE"
+          chmod 600 "$PWFILE"
+          kill "$CPID"
+          wait "$CPID" || true
+          sleep 2
+        fi
+        exec /docker-entrypoint.sh crate $BASE $HBA
+    # Runs as the unprivileged crate user
+    # 1000:1000 (the image's own account;
+    # the image entrypoint drops to it when
+    # started as root, so do not remove this).
+    # CrateDB refuses to run as root. The
+    # data folder is writable by this user.
+    user: "1000:1000"
+    # Healthcheck: the HTTP root endpoint
+    # answers 200 once the node is up. It
+    # needs no password: from the container
+    # loopback the crate superuser is trusted
+    # (see command), and before authentication
+    # is enabled the endpoint is open. The
+    # image ships curl (verified live). Proxy
+    # variables are unset first so the probe
+    # always goes directly to loopback.
+    healthcheck:
+      test: ["CMD-SHELL", "unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; curl -fs http://127.0.0.1:4200/ || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+    # Third-party API disclosure: CrateDB as
+    # packaged sends no telemetry and makes
+    # no outbound server connections: the
+    # built-in usage data collector (default
+    # https://udc.crate.io/) is disabled, and
+    # the Admin UI assets are served locally.
+    # The Admin UI in the browser may fetch
+    # the signed-in user's Gravatar avatar
+    # image from gravatar.com. No update check,
+    # no cloud service, no data leaves the NAS
+    # except that optional browser-side avatar
+    # fetch. Port 19081 requires the generated
+    # admin password from outside the container.
+
+x-app-meta:
+  web:
+    port: 19081
+    protocol: http
